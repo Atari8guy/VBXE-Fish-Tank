@@ -1,0 +1,827 @@
+#!/usr/bin/env python3
+"""
+Milestone 1 data generator for the VBXE fish tank.
+
+Builds everything the 6502 engine loads:
+  - 256-entry palette (laid out per the design doc's palette plan)
+  - 4 rock colour variants (palette entries 64-95)
+  - background 336x240 (water, light shafts, sand, rocks, back coral,
+    sunken-ship back half and interior)
+  - ship front layer sprite (side wall, portholes, broken ends)
+  - foreground coral sprite
+  - clownfish: 8 swim frames + 2 turn frames, 32x18, facing right
+  - scripted fish path (one loop, 50 fps), with "inside ship" flags
+  - VRAM image, XDLs, blitter control block lists
+Outputs asm include files, binary data and preview images.
+"""
+import math, os
+import numpy as np
+from PIL import Image, ImageDraw
+from scipy import ndimage
+
+OUT = os.path.dirname(os.path.abspath(__file__))
+W, H = 336, 240
+rng = np.random.default_rng(1982)
+
+# ------------------------------------------------------------------ palette
+pal = np.zeros((256, 3), dtype=np.int32)
+
+def ramp(i0, n, c0, c1, gamma=1.0):
+    for k in range(n):
+        t = (k / (n - 1)) ** gamma
+        pal[i0 + k] = [round(c0[j] + (c1[j] - c0[j]) * t) for j in range(3)]
+
+WATER0, NWATER = 1, 31
+SAND0, NSAND = 32, 32
+ROCK0, NROCK = 64, 32
+PINK0, NPINK = 96, 11
+PURP0, NPURP = 107, 11
+ORNG0, NORNG = 118, 10
+WOOD0, NWOOD = 128, 24
+BRASS0, NBRASS = 152, 8
+FISH0 = 160
+
+ramp(WATER0, NWATER, (4, 18, 46), (70, 160, 200), 1.1)
+ramp(SAND0, NSAND, (30, 30, 34), (220, 218, 212), 0.95)   # gravel (grey to start)
+ROCK_VARIANTS = [
+    ("grey",      (22, 22, 26), (205, 205, 210)),
+    ("sandstone", (42, 28, 18), (232, 196, 146)),
+    ("red",       (36, 12, 10), (214, 112, 86)),
+    ("slate",     (14, 20, 32), (146, 172, 198)),
+]
+ramp(ROCK0, NROCK, ROCK_VARIANTS[0][1], ROCK_VARIANTS[0][2])
+ramp(PINK0, NPINK, (60, 8, 30), (255, 160, 200))
+ramp(PURP0, NPURP, (26, 8, 48), (205, 150, 255))
+ramp(ORNG0, NORNG, (70, 28, 0), (255, 205, 90))
+ramp(WOOD0, 12, (8, 10, 14), (92, 104, 116))              # ship: weathered blue-grey resin
+ramp(WOOD0 + 11, 13, (92, 104, 116), (210, 208, 196))
+ramp(BRASS0, NBRASS, (18, 40, 12), (130, 178, 64))         # ship: moss
+
+# clownfish block (16 entries, 160-175)
+FISH_COLS = [
+    (8, 6, 6),        # 160 outline black
+    (52, 20, 6),      # 161 dark edge
+    (120, 38, 0),     # 162 orange ramp...
+    (168, 60, 0),
+    (210, 86, 6),
+    (238, 112, 20),
+    (252, 142, 40),
+    (255, 178, 80),   # 167
+    (140, 140, 150),  # 168 white ramp
+    (190, 190, 200),
+    (228, 228, 236),
+    (255, 255, 255),  # 171
+    (4, 4, 8),        # 172 eye
+    (90, 30, 4),      # 173 deep orange
+    (60, 60, 70),     # 174 grey shadow
+    (255, 210, 150),  # 175 highlight
+]
+for k, c in enumerate(FISH_COLS):
+    pal[FISH0 + k] = c
+
+GRAVEL_VARIANTS = [
+    ("grey",      (30, 30, 34), (220, 218, 212)),
+    ("sandstone", (48, 36, 24), (242, 220, 172)),
+    ("red",       (40, 16, 12), (230, 150, 118)),
+    ("slate",     (18, 24, 36), (176, 196, 214)),
+]
+gravel_tables = []
+for name, c0, c1 in GRAVEL_VARIANTS:
+    t = []
+    for k in range(NSAND):
+        tt = (k / (NSAND - 1)) ** 0.95
+        t.append([round(c0[j] + (c1[j] - c0[j]) * tt) for j in range(3)])
+    gravel_tables.append(t)
+
+SPARK0, NSPARK = 208, 8           # water-surface glints, rotated for shimmer
+SPARK_COLS = [(110, 190, 225), (140, 210, 238), (180, 228, 248), (220, 244, 255),
+              (250, 255, 255), (220, 244, 255), (180, 228, 248), (140, 210, 238)]
+for k, c in enumerate(SPARK_COLS):
+    pal[SPARK0 + k] = c
+
+rock_tables = []
+for name, c0, c1 in ROCK_VARIANTS:
+    t = []
+    for k in range(NROCK):
+        tt = k / (NROCK - 1)
+        t.append([round(c0[j] + (c1[j] - c0[j]) * tt) for j in range(3)])
+    rock_tables.append(t)
+
+# ------------------------------------------------------------------ helpers
+BAYER = np.array([[0, 8, 2, 10], [12, 4, 14, 6], [3, 11, 1, 9], [15, 7, 13, 5]]) / 16.0
+
+def dither(level, n, ys, xs):
+    """level 0..1 -> integer 0..n-1 with ordered dithering."""
+    b = BAYER[ys % 4, xs % 4] - 0.5
+    v = np.clip(level, 0, 1) * (n - 1) + b * 0.9
+    return np.clip(np.round(v), 0, n - 1).astype(np.int32)
+
+YY, XX = np.mgrid[0:H, 0:W]
+
+def blur(a, r):
+    return ndimage.gaussian_filter(a.astype(float), r)
+
+def noise2(shape, scale, seed):
+    r = np.random.default_rng(seed)
+    small = r.random((shape[0] // scale + 3, shape[1] // scale + 3))
+    big = ndimage.zoom(small, scale, order=3)[:shape[0], :shape[1]]
+    return (big - big.min()) / (big.max() - big.min() + 1e-9)
+
+def shade_mask(mask, r=3.0, light=(-0.7, -0.7), amb=0.35, k=2.2):
+    """Height-map shading for a blob mask. Returns 0..1 level inside mask."""
+    h = blur(mask, r)
+    gy, gx = np.gradient(h)
+    lam = amb + 0.45 * h + k * (gx * light[0] + gy * light[1])
+    return np.clip(lam, 0, 1)
+
+def shade_dome(mask, amb=0.22, k=0.55, light=(0.6, 0.8), tex=None):
+    """Rounded shading: distance-to-edge height per component, lit from top-left."""
+    d = ndimage.distance_transform_edt(mask)
+    lab, n = ndimage.label(mask)
+    if n:
+        mx = ndimage.maximum(d, lab, index=np.arange(1, n + 1))
+        norm = np.ones(n + 1)
+        norm[1:] = np.maximum(mx, 1)
+        h = np.sqrt(d / norm[lab])
+    else:
+        h = d
+    h = blur(h, 0.8)
+    gy, gx = np.gradient(h)
+    lam = amb + 0.40 * h + k * 3.0 * (gx * light[0] + gy * light[1])
+    return np.clip(lam, 0, 1)
+
+def blob(cx, cy, rx, ry, seed, rough=0.18):
+    r = np.random.default_rng(seed)
+    ang = np.arctan2((YY - cy) / ry, (XX - cx) / rx)
+    rad = np.hypot((XX - cx) / rx, (YY - cy) / ry)
+    f = 1.0
+    for k in range(2, 7):
+        f = f + rough / k * np.sin(k * ang + r.random() * 6.28)
+    return rad < f
+
+# ------------------------------------------------------------------ scene geometry
+def sand_top(x):
+    return 204 + 3.5 * np.sin(x / 37.0) + 2.0 * np.sin(x / 13.0 + 1.0)
+
+# ship (screen coordinates): aquarium-ornament style wreck, bow to the right
+SHIP_OUTLINE = [
+    (140, 214), (140, 112), (146, 112), (146, 106), (154, 106), (154, 112), (162, 112), (162, 106),
+    (170, 106), (170, 112), (178, 112), (178, 106), (186, 106), (186, 140),
+    (246, 142), (260, 140), (276, 134), (292, 124), (306, 114), (316, 106),
+    (315, 120), (309, 138), (300, 158), (290, 178), (280, 198), (272, 216), (140, 216),
+]
+HOLE_Y = 176                       # centre line of the hull holes
+FISH_BAND_Y = HOLE_Y - 9           # fish top when inside the ship
+BOW_HOLE = (282, HOLE_Y, 22, 16)   # cx, cy, rx, ry  (fish enters here)
+STERN_HOLE = (166, HOLE_Y, 22, 16) # fish leaves here
+WINDOWS = [(236, HOLE_Y, 6.5), (210, HOLE_Y, 6.5)]
+CASTLE_WINDOWS = [(150, 122, 6, 9), (166, 122, 6, 9)]   # x, y, w, h
+
+def poly_mask(points, w=W, h=H):
+    from PIL import ImageDraw
+    img = Image.new("L", (w, h), 0)
+    ImageDraw.Draw(img).polygon(points, fill=255)
+    return np.array(img) > 0
+
+hull_mask = poly_mask(SHIP_OUTLINE) & (YY <= sand_top(XX) + 2)
+# chipped, uneven outline like a moulded ornament
+_d = ndimage.distance_transform_edt(hull_mask)
+_n = noise2((H, W), 2, 93)
+hull_mask &= ~((_d < 2.5) & (_n > 0.60) & (YY < sand_top(XX) - 8))
+hull_mask = ndimage.binary_opening(hull_mask, iterations=1)
+
+# ------------------------------------------------------------------ background
+bg = np.zeros((H, W), dtype=np.int32)
+
+# water with light shafts and faint caustics near the top
+lev = 0.92 - (YY / (H - 1)) ** 0.9 * 0.78
+for x0, w, s in [(40, 16, 0.20), (130, 24, 0.16), (230, 14, 0.18), (300, 20, 0.12)]:
+    d = XX - (x0 + YY * 0.32)
+    lev += s * np.exp(-(d / w) ** 2) * (1 - YY / H) ** 1.3
+caus = noise2((H, W), 9, 7)
+lev += (caus - 0.5) * 0.10 * np.clip(1 - YY / 90.0, 0, 1)
+bg[:] = WATER0 + dither(lev, NWATER, YY, XX)
+
+# water surface: a bright band at the top with moving glints (the XDL
+# ripples these 16 lines; the glint colours rotate)
+SURF = 16
+band = YY < SURF
+fade_ = np.clip(1 - YY / SURF, 0, 1)
+slev_ = lev + 0.07 * fade_ + 0.05 * fade_ * np.sin(XX / 5.0 + np.sin(YY * 1.3) * 2)
+bg[band] = WATER0 + dither(np.clip(slev_, 0, 1), NWATER, YY, XX)[band]
+net = np.abs(np.sin(XX / 6.5 + 1.8 * np.sin(YY / 2.3 + XX / 17.0))) * np.abs(np.sin(XX / 11.0 - YY / 3.1))
+glint = band & (net > 0.80 + 0.15 * (YY / SURF) ** 2)
+bg[glint] = SPARK0 + ((XX[glint] // 3 + YY[glint]) % NSPARK)
+
+# back coral (purple branching, right side, and orange brain coral)
+def branch_mask(segments, thick):
+    img = Image.new("L", (W, H), 0)
+    from PIL import ImageDraw
+    d = ImageDraw.Draw(img)
+    for (x0, y0, x1, y1, t) in segments:
+        d.line([(x0, y0), (x1, y1)], fill=255, width=int(t))
+        d.ellipse([x1 - t / 2, y1 - t / 2, x1 + t / 2, y1 + t / 2], fill=255)
+    return np.array(img) > 0
+
+def grow(x, y, ang, length, thick, depth, r, segs):
+    if depth == 0 or length < 3:
+        return
+    x1 = x + math.cos(ang) * length
+    y1 = y + math.sin(ang) * length
+    segs.append((x, y, x1, y1, thick))
+    n = 2 if depth > 1 else 1
+    for i in range(n):
+        da = (r.random() - 0.5) * 0.9 + (0.45 if i == 0 else -0.45)
+        grow(x1, y1, ang + da, length * (0.68 + r.random() * 0.15),
+             max(2, thick * 0.75), depth - 1, r, segs)
+
+r = np.random.default_rng(5)
+segs = []
+grow(318, 214, -1.62, 22, 6, 5, r, segs)
+grow(326, 214, -1.35, 18, 5, 4, r, segs)
+m = branch_mask(segs, 6)
+lv = shade_dome(m, amb=0.20, k=0.9) + (noise2((H, W), 3, 11) - 0.5) * 0.15
+bg[m] = PURP0 + dither(lv, NPURP, YY, XX)[m]
+
+# sand
+st = sand_top(XX)
+sand = YY >= st
+ripple = 0.08 * np.sin((XX * 0.9 + YY * 2.6) / 4.5) * np.clip((YY - st) / 8, 0, 1)
+grain = (rng.random((H, W)) - 0.5) * 0.18
+slev = 0.30 + 0.10 * (noise2((H, W), 7, 3) - 0.5) + grain * 0.5    # dark gaps
+# aquarium gravel: small rounded pebbles, painted back to front
+gr = np.random.default_rng(404)
+npeb = 2600
+pcx = gr.uniform(-2, W + 2, npeb)
+pcy = gr.uniform(sand_top(pcx) - 1, H + 2)
+order = np.argsort(pcy)
+for k in order:
+    cx_, cy_ = pcx[k], pcy[k]
+    depthf = np.clip((cy_ - sand_top(cx_)) / 36.0, 0, 1)        # nearer = bigger
+    rx_ = gr.uniform(1.3, 2.4) * (0.8 + 0.6 * depthf)
+    ry_ = rx_ * gr.uniform(0.55, 0.8)
+    base = gr.uniform(0.38, 0.80)
+    x0, x1 = int(cx_ - rx_ - 1), int(cx_ + rx_ + 2)
+    y0, y1 = int(cy_ - ry_ - 1), int(cy_ + ry_ + 2)
+    x0, y0 = max(x0, 0), max(y0, 0)
+    x1, y1 = min(x1, W), min(y1, H)
+    if x0 >= x1 or y0 >= y1:
+        continue
+    yy_, xx_ = np.mgrid[y0:y1, x0:x1]
+    ex = (xx_ - cx_) / rx_
+    ey = (yy_ - cy_) / ry_
+    e = ex ** 2 + ey ** 2
+    m_ = e <= 1
+    lit = base + 0.22 * (-(ex * 0.6 + ey * 0.8)) * m_ - 0.12 * e
+    reg = slev[y0:y1, x0:x1]
+    reg[m_] = lit[m_]
+slev += 0.10 * np.exp(-((YY - st) / 3.0) ** 2)          # lit top edge
+slev -= 0.22 * np.clip((YY - 226) / 20, 0, 1)            # darker at the front
+
+# shadows on the sand from rocks and ship (computed below), applied later
+rock_specs = [
+    (96, 206, 30, 22, 21), (134, 214, 18, 13, 22), (66, 217, 17, 12, 23),
+    (112, 226, 14, 9, 24), (34, 228, 12, 8, 25), (322, 224, 18, 14, 26),
+    (300, 232, 10, 7, 27),
+]
+rocks = np.zeros((H, W), bool)
+for cx, cy, rx, ry, sd in rock_specs:
+    rocks |= blob(cx, cy, rx, ry, sd)
+
+shadow_src = rocks
+shadow = ndimage.shift(shadow_src.astype(float), (3, 6), order=0)
+shadow = blur(shadow, 2.5)
+slev -= 0.30 * shadow
+bg[sand] = SAND0 + dither(slev, NSAND, YY, XX)[sand]
+
+# rocks
+rtex = noise2((H, W), 4, 41)
+rl = shade_dome(rocks, amb=0.22, k=2.6) + (rtex - 0.5) * 0.28 + (rng.random((H, W)) - 0.5) * 0.08
+edge = rocks & ~ndimage.binary_erosion(rocks)
+rl[edge] -= 0.18
+bg[rocks] = ROCK0 + dither(rl, NROCK, YY, XX)[rocks]
+
+# ship back layer (mast, rigging, dark interior, chest): its own layer,
+# composited onto the base background by the blitter at either side
+sback = np.zeros((H, W), dtype=np.int32)
+
+# mast, yard and rigging (fish swim in front of them)
+from PIL import ImageDraw
+rig = Image.new("L", (W, H), 0)
+rd = ImageDraw.Draw(rig)
+MAST_X = 228
+rd.line([(MAST_X, 34), (MAST_X, 142)], fill=3, width=4)          # mast
+rd.line([(212, 50), (244, 50)], fill=3, width=2)                 # yard
+rd.line([(MAST_X - 4, 34), (MAST_X + 4, 34)], fill=3, width=2)   # cap
+rd.line([(314, 108), (334, 96)], fill=3, width=3)                # bowsprit
+for (a, b) in [((MAST_X, 38), (312, 110)), ((MAST_X, 38), (146, 108)),
+               ((MAST_X, 64), (296, 124)), ((MAST_X, 64), (162, 108)),
+               ((244, 50), (332, 97))]:
+    rd.line([a, b], fill=1, width=1)                             # rigging lines
+rig = np.array(rig)
+spar = rig == 3
+line = rig == 1
+sl = 0.10 + 0.10 * np.cos((XX - MAST_X) / 2.0) * (np.abs(XX - MAST_X) < 3) + (noise2((H, W), 2, 52) - 0.5) * 0.08
+sback[spar] = WOOD0 + dither(sl, NWOOD, YY, XX)[spar]
+sback[line & ~spar] = WOOD0 + 2
+
+# ship back half: dark interior, seen through the hull holes and windows
+il = 0.05 + 0.06 * (noise2((H, W), 5, 61) - 0.5)
+il += 0.03 * (noise2((H, W), 2, 62) - 0.5)                  # rough far side
+sback[hull_mask] = WOOD0 + dither(il, NWOOD, YY, XX)[hull_mask]
+
+# treasure chest on the sand by the stern
+chest_body = (XX >= 150) & (XX <= 172) & (YY >= 214) & (YY <= 225)
+chest_lid = (((XX - 161) / 11.5) ** 2 + ((YY - 214) / 6.0) ** 2 <= 1) & (YY < 214)
+chest = chest_body | chest_lid
+cl_ = 0.30 + 0.25 * (1 - (YY - 208) / 18.0) + 0.10 * np.sin(XX * 1.2)
+cl_[chest_lid] += 0.25
+band = (np.abs(XX - 161) < 2) | (np.abs(YY - 214) < 1)
+cl_[band & chest] = 0.95
+cl_[(np.abs(XX - 161) < 2) & (YY >= 216) & (YY <= 219)] = 0.05   # lock
+sback[chest] = ORNG0 + dither(cl_, NORNG, YY, XX)[chest]
+
+# airstone for the bubble stream, in the front gravel
+AIRX, AIRY = 268, 227
+air = (((XX - AIRX) / 9.0) ** 2 + ((YY - AIRY) / 4.2) ** 2) <= 1
+airl = shade_dome(air, amb=0.42, k=1.4) + (rng.random((H, W)) - 0.5) * 0.25
+airl -= 0.25 * (noise2((H, W), 1, 120) > 0.7)                 # porous
+bg[air] = WOOD0 + dither(airl, NWOOD, YY, XX)[air]
+
+# brain coral (orange) sitting on the sand
+bc = blob(200, 228, 13, 8, 31, 0.12)
+bl = shade_dome(bc, amb=0.20, k=1.0) + 0.12 * np.sin((XX * 1.3 + np.sin(YY * 0.7) * 4))
+bg[bc] = ORNG0 + dither(bl, NORNG, YY, XX)[bc]
+
+
+
+# ------------------------------------------------------------------ ship front layer
+SX0, SY0 = 136, 104
+SW, SH = 184, 116                     # sprite box: x 136-319, y 104-219
+sy, sx = np.mgrid[SY0:SY0 + SH, SX0:SX0 + SW]
+hm = hull_mask[SY0:SY0 + SH, SX0:SX0 + SW]
+
+def ragged_ellipse(cx, cy, rx, ry, seed):
+    r_ = np.random.default_rng(seed)
+    ang = np.arctan2(sy - cy, sx - cx)
+    f = 1 + 0.06 * np.sin(5 * ang + r_.random() * 6) + 0.04 * np.sin(9 * ang + r_.random() * 6)
+    return ((sx - cx) / rx) ** 2 + ((sy - cy) / ry) ** 2 <= f ** 2
+
+holes = ragged_ellipse(*BOW_HOLE, 91) | ragged_ellipse(*STERN_HOLE, 92)
+for (wx, wy, wr) in WINDOWS:
+    holes |= np.hypot(sx - wx, sy - wy) <= wr
+for (wx, wy, ww, wh) in CASTLE_WINDOWS:
+    holes |= (sx >= wx) & (sx < wx + ww) & (sy >= wy) & (sy < wy + wh)
+for (wx, wy) in [(298, 134), (288, 146)]:        # small round windows near the bow
+    holes |= np.hypot(sx - wx, sy - wy) <= 2.6
+
+body = hm & ~holes
+# depth below the top outline, per column
+topy = np.argmax(hm, axis=0)
+depth = (sy - SY0) - topy[None, :]
+
+# weathered grey resin: lit from top-left, darker low down
+d_edge = ndimage.distance_transform_edt(hm)
+wl = 0.66 - 0.32 * np.clip(depth / 90.0, 0, 1)
+wl += 0.08 * (noise2((SH, SW), 3, 71) - 0.5) + 0.10 * (noise2((SH, SW), 9, 74) - 0.5)
+plank = (((depth + 1.5 * np.sin(sx / 23.0)).astype(int) % 7) == 6) & (sx > 186) & (noise2((SH, SW), 3, 73) > 0.25)
+wl -= 0.16 * plank
+crack = (noise2((SH, SW), 2, 75) > 0.86)
+wl -= 0.18 * crack
+# vertical drip stains and blotchy weathering
+r_ = np.random.default_rng(76)
+drip = ndimage.zoom(r_.random((SH // 14 + 2, SW // 2 + 2)), (14, 2), order=1)[:SH, :SW]
+wl -= 0.22 * np.clip(drip - 0.62, 0, 1) * 3
+wl -= 0.12 * (noise2((SH, SW), 4, 80) > 0.70)
+wl += 0.22 * (depth < 3)                          # top surfaces catch the light
+wl -= 0.30 * (d_edge < 1.5) * (depth >= 3)        # dark outline on the sides
+castle = sx < 186
+wl += 0.06 * castle - 0.12 * (castle & (np.abs(sx - 186) < 2))
+# rims: darker band around every hole
+rim = ndimage.binary_dilation(holes, iterations=2) & ~holes
+wl -= 0.28 * rim
+# a little extra shadow along the right side of each hole
+rim2 = ndimage.shift(holes.astype(float), (0, 2), order=0) > 0
+wl -= 0.12 * (rim2 & ~holes)
+
+front = np.zeros((SH, SW), dtype=np.int32)
+front[body] = WOOD0 + dither(wl, NWOOD, sy, sx)[body]
+
+# moss: on top surfaces, in patches, and along the base
+mn = noise2((SH, SW), 5, 77)
+moss = body & (((depth < 9) & (mn > 0.55)) | (mn > 0.80) |
+               ((sy > sand_top(sx) - 9) & (noise2((SH, SW), 3, 78) > 0.35)))
+ml_ = 0.25 + 0.6 * noise2((SH, SW), 2, 79) - 0.25 * np.clip(depth / 80, 0, 1)
+front[moss] = BRASS0 + dither(ml_, NBRASS, sy, sx)[moss]
+
+# below the sand line the sand (background) shows
+front[sy > sand_top(sx) + 1] = 0
+
+# ------------------------------------------------------------------ rock arch
+# Natural stone arch, opening facing the viewer. Three depths for fish:
+#   behind  - drawn before the arch: seen only through the back opening
+#   through - between the inner surfaces (back layer) and the front face
+#   front   - drawn after the whole arch
+AX0, AY0, AW, AH = 148, 84, 158, 134          # sprite box: x 148-305, y 84-217
+ARCH_FRONT_OPEN = (228, 202, 38, 54)          # cx, cy, rx, ry (front face opening)
+ARCH_BACK_OPEN = (234, 204, 29, 44)           # smaller, offset: the far side
+arch = (blob(172, 170, 21, 50, 101, 0.14) | blob(285, 172, 19, 46, 102, 0.14) |
+        blob(228, 124, 76, 27, 103, 0.12) | blob(194, 110, 26, 17, 104, 0.2) |
+        blob(262, 114, 28, 18, 105, 0.2) | blob(228, 104, 18, 10, 112, 0.3))
+arch &= (YY <= sand_top(XX) + 2) & (XX >= AX0) & (XX < AX0 + AW) & (YY >= AY0)
+fo = (((XX - ARCH_FRONT_OPEN[0]) / ARCH_FRONT_OPEN[2]) ** 2 +
+      ((YY - ARCH_FRONT_OPEN[1]) / ARCH_FRONT_OPEN[3]) ** 2 <= 1)
+_ang = np.arctan2(YY - ARCH_FRONT_OPEN[1], XX - ARCH_FRONT_OPEN[0])
+fo &= (((XX - ARCH_FRONT_OPEN[0]) / ARCH_FRONT_OPEN[2]) ** 2 +
+       ((YY - ARCH_FRONT_OPEN[1]) / ARCH_FRONT_OPEN[3]) ** 2 <= (1 + 0.05 * np.sin(7 * _ang)) ** 2)
+bo = (((XX - ARCH_BACK_OPEN[0]) / ARCH_BACK_OPEN[2]) ** 2 +
+      ((YY - ARCH_BACK_OPEN[1]) / ARCH_BACK_OPEN[3]) ** 2 <= 1)
+arch |= (XX >= 172) & (XX <= 285) & (YY >= 124) & (YY <= sand_top(XX) + 2)   # solid between the legs
+arch = ndimage.binary_closing(arch, iterations=3) & (YY <= sand_top(XX) + 2)
+arch |= fo & (YY <= sand_top(XX) + 2)          # the opening belongs to the arch
+arch_front_m = arch & ~fo
+arch_back_m = arch & fo & ~bo                 # inner surfaces seen through the opening
+
+# front face: dome-shaded rock in the user's rock colour, with moss on top
+al = shade_dome(arch & ~fo, amb=0.24, k=2.4) + (noise2((H, W), 4, 106) - 0.5) * 0.26 \
+     + (rng.random((H, W)) - 0.5) * 0.08
+al -= 0.22 * ((arch & ~fo) & ~ndimage.binary_erosion(arch & ~fo))
+rim = ndimage.binary_dilation(fo, iterations=2) & arch_front_m
+al -= 0.22 * rim
+crk = noise2((H, W), 2, 107) > 0.85
+al -= 0.15 * crk
+afront = np.zeros((H, W), dtype=np.int32)
+afront[arch_front_m] = ROCK0 + dither(al, NROCK, YY, XX)[arch_front_m]
+atop = np.zeros_like(arch)
+atop[1:] = (arch & ~fo)[1:] & ~(arch & ~fo)[:-1]
+atop = ndimage.binary_dilation(atop, iterations=3) & arch_front_m
+amoss = atop & (noise2((H, W), 4, 108) > 0.45) | (arch_front_m & (noise2((H, W), 6, 109) > 0.82))
+aml = 0.3 + 0.6 * noise2((H, W), 2, 110)
+afront[amoss] = BRASS0 + dither(aml, NBRASS, YY, XX)[amoss]
+# inner surfaces: rock in shadow, lighter towards the opening's edge
+ail = 0.08 + 0.26 * np.clip(ndimage.distance_transform_edt(~bo) / 10.0, 0, 1) \
+      + (noise2((H, W), 3, 111) - 0.5) * 0.12
+aback = np.zeros((H, W), dtype=np.int32)
+aback[arch_back_m] = ROCK0 + dither(ail, NROCK, YY, XX)[arch_back_m]
+
+# ------------------------------------------------------------------ foreground coral
+CX0, CY0, CW, CH = 0, 168, 72, 72
+r = np.random.default_rng(8)
+segs = []
+grow(30, 238, -1.45, 20, 7, 6, r, segs)
+grow(46, 238, -1.80, 16, 6, 5, r, segs)
+img_full = branch_mask(segs, 7)
+cm = img_full[CY0:CY0 + CH, CX0:CX0 + CW]
+cy_, cx_ = np.mgrid[CY0:CY0 + CH, CX0:CX0 + CW]
+fullshade = shade_dome(img_full, amb=0.22, k=0.9)[CY0:CY0 + CH, CX0:CX0 + CW]
+cl = fullshade + (noise2((CH, CW), 2, 81) - 0.5) * 0.18
+tips = blur(cm, 1.2) < 0.45
+cl += 0.15 * (tips & cm)
+coral = np.zeros((CH, CW), dtype=np.int32)
+coral[cm] = PINK0 + dither(cl, NPINK, cy_, cx_)[cm]
+
+# ------------------------------------------------------------------ clownfish frames
+FW, FH = 32, 18
+SS = 6   # supersampling
+
+def fish_rgba(phase, xscale=1.0):
+    """Render one clownfish frame, facing right, at FW x FH. Returns RGBA float."""
+    n = FH * SS, FW * SS
+    py, px = (np.mgrid[0:n[0], 0:n[1]] + 0.5) / SS
+    # turn: squash horizontally around the centre
+    px = 16 + (px - 16) / xscale
+    wag = math.sin(phase)
+    # body bend: tail end swings, head steady
+    bend = 1.1 * wag * np.clip((20 - px) / 14, 0, 1) ** 1.5
+    qy = py - bend
+    cx, cy, rx, ry = 17.0, 9.0, 11.2, 6.6
+    e = ((px - cx) / rx) ** 2 + ((qy - cy) / ry) ** 2
+    body = e <= 1.0
+    # nose: slightly blunter front
+    body |= (((px - 26.0) / 3.6) ** 2 + ((qy - 9.6) / 4.6) ** 2) <= 1
+    # tail fin
+    tx0 = 6.8
+    tw = 6.2 + 0.6 * math.cos(phase)
+    t = (tx0 - px) / tw                         # 0 at base, 1 at tip
+    toff = 2.6 * wag
+    half = 2.2 + 5.2 * t
+    notch = 1.6 * np.clip(t - 0.6, 0, 1) * 4 * (np.abs(qy - (cy + toff * t)) < 1.4)
+    tail = (t >= 0) & (t <= 1) & (np.abs(qy - (cy + toff * t)) <= half) & ~((t > 0.8) & (notch > 0))
+    # dorsal fin (soft hump along the back)
+    dors = (px > 9) & (px < 25) & (qy > cy - ry - 2.6 + 1.5 * np.cos((px - 17) / 8 * math.pi / 1.2)) & (qy < cy - ry + 1.5)
+    # anal fin
+    anal = (px > 10) & (px < 19) & (qy < cy + ry + 2.0 - 1.2 * np.abs(px - 14.5) / 4.5) & (qy > cy + ry - 1)
+    # pectoral fin, flapping
+    pa = 0.6 + 0.5 * math.sin(phase * 2)
+    pect = (((px - 21.0) * math.cos(pa) + (qy - 11.0) * math.sin(pa)) / 2.5) ** 2 + \
+           ((-(px - 21.0) * math.sin(pa) + (qy - 11.0) * math.cos(pa)) / 1.4) ** 2 <= 1
+
+    fins = tail | dors | anal
+    shape = body | fins
+    col = np.zeros(n + (3,))
+    # orange shading: lighter on top
+    sh = np.clip(0.62 - (qy - cy) / ry * 0.30, 0, 1)
+    orange = np.stack([255 * (0.55 + 0.45 * sh), 120 * (0.35 + 0.75 * sh), 20 * sh], -1)
+    col[shape] = orange[shape]
+    # white bands with black edges
+    def band(xc, width, curve):
+        xb = xc + curve * ((qy - cy) / ry) ** 2
+        d = np.abs(px - xb)
+        return d, xb
+    bands = [(24.0, 1.6, -1.6), (16.2, 1.8, 1.4), (7.6, 1.2, 0.8)]
+    edge_mask = np.zeros(n, bool)
+    white = np.zeros(n, bool)
+    for xc, wdt, curve in bands:
+        d, xb = band(xc, wdt, curve)
+        white |= (d <= wdt) & shape
+        edge_mask |= (d > wdt) & (d <= wdt + 0.75) & shape
+    wsh = np.clip(0.85 - (qy - cy) / ry * 0.15, 0, 1)
+    col[white] = np.stack([255 * wsh, 255 * wsh, 262 * wsh], -1)[white]
+    col[edge_mask] = (12, 8, 8)
+    # black fin edges
+    fin_edge = fins & ~ndimage.binary_erosion(fins, iterations=SS // 2 + 1)
+    col[fin_edge & ~body] = (14, 8, 6)
+    # pectoral (drawn over body)
+    col[pect & body & ~white] = (200, 80, 10)
+    # eye
+    ex, ey = 25.0 if xscale == 1 else 16 + (25 - 16) * xscale, 7.0
+    if xscale == 1.0:
+        pass
+    eye = np.hypot((px - 25.0), (qy - 7.0)) <= 1.7
+    col[eye & shape] = (4, 4, 8)
+    hl = np.hypot((px - 25.6), (qy - 6.4)) <= 0.55
+    col[hl & shape] = (255, 255, 255)
+    # body outline
+    outl = shape & ~ndimage.binary_erosion(shape, iterations=SS // 2 + 1)
+    col[outl & body] = col[outl & body] * 0.45
+    alpha = shape.astype(float)
+    # downsample
+    def ds(a):
+        return a.reshape(FH, SS, FW, SS, *a.shape[2:]).mean(axis=(1, 3))
+    a = ds(alpha)
+    c = ds(col * alpha[..., None]) / np.maximum(a[..., None], 1e-6)
+    return c, a
+
+fish_pal = np.array(FISH_COLS, float)
+
+def quant_fish(c, a):
+    out = np.zeros((FH, FW), dtype=np.int32)
+    on = a >= 0.45
+    flat = c[on]
+    d = ((flat[:, None, :] - fish_pal[None, :, :]) ** 2).sum(-1)
+    d[:, 12] += 3000   # reserve 172 (eye) for true near-black only
+    out[on] = FISH0 + d.argmin(1)
+    return out
+
+fish_frames = []
+for k in range(8):
+    c, a = fish_rgba(2 * math.pi * k / 8)
+    fish_frames.append(quant_fish(c, a))
+for s in (0.62, 0.30):
+    c, a = fish_rgba(0.0, s)
+    fish_frames.append(quant_fish(c, a))
+NFRAMES = len(fish_frames)   # 10
+
+# ------------------------------------------------------------------ blue tang and neon tetra
+TANG0, TETRA0 = 176, 192
+TANG_COLS = [
+    (6, 10, 30), (4, 4, 8), (20, 40, 110), (30, 62, 160), (42, 90, 210), (64, 122, 236),
+    (92, 156, 250), (130, 190, 255), (196, 146, 0), (244, 204, 30), (255, 240, 120),
+    (255, 255, 255), (14, 24, 70), (160, 214, 255), (140, 100, 0), (70, 70, 80),
+]
+TETRA_COLS = [
+    (10, 14, 20), (44, 62, 72), (0, 90, 200), (0, 150, 235), (40, 205, 255), (130, 240, 255),
+    (150, 10, 20), (220, 32, 44), (255, 96, 96), (110, 120, 130), (160, 168, 176),
+    (204, 210, 216), (240, 244, 248), (4, 4, 8), (120, 140, 150), (255, 255, 255),
+]
+for k, c in enumerate(TANG_COLS):
+    pal[TANG0 + k] = c
+for k, c in enumerate(TETRA_COLS):
+    pal[TETRA0 + k] = c
+
+def supersample(fw, fh, ss, xscale):
+    py, px = (np.mgrid[0:fh * ss, 0:fw * ss] + 0.5) / ss
+    px = fw / 2 + (px - fw / 2) / xscale
+    return py, px
+
+def downsample(col, alpha, fw, fh, ss):
+    def ds(a):
+        return a.reshape(fh, ss, fw, ss, *a.shape[2:]).mean(axis=(1, 3))
+    a = ds(alpha)
+    c = ds(col * alpha[..., None]) / np.maximum(a[..., None], 1e-6)
+    return c, a
+
+def quantize(c, a, cols, base, fw, fh, reserve=()):
+    out = np.zeros((fh, fw), dtype=np.int32)
+    on = a >= 0.45
+    flat = c[on]
+    pc = np.array(cols, float)
+    d = ((flat[:, None, :] - pc[None, :, :]) ** 2).sum(-1)
+    for r_ in reserve:
+        d[:, r_] += 3000
+    out[on] = base + d.argmin(1)
+    return out
+
+def tang_rgba(phase, xscale=1.0):
+    fw, fh, ss = 40, 24, 5
+    py, px = supersample(fw, fh, ss, xscale)
+    wag = math.sin(phase)
+    bend = 1.0 * wag * np.clip((22 - px) / 14, 0, 1) ** 1.5
+    qy = py - bend
+    cx, cy, rx, ry = 22.0, 12.0, 14.0, 9.6
+    body = ((px - cx) / rx) ** 2 + ((qy - cy) / ry) ** 2 <= 1
+    body |= (((px - 34.0) / 3.4) ** 2 + ((qy - 11.0) / 4.4) ** 2) <= 1          # snout
+    t = (8.6 - px) / 8.4
+    toff = 2.8 * wag
+    half = 2.4 + 6.4 * t
+    lunate = (t > 0.85) & (np.abs(qy - (cy + toff * t)) < 2.2)
+    tail = (t >= 0) & (t <= 1) & (np.abs(qy - (cy + toff * t)) <= half) & ~lunate
+    finring = (((px - cx) / (rx + 0.8)) ** 2 + ((qy - cy) / (ry + 2.3)) ** 2 <= 1) & ~body
+    dors = finring & (qy < cy) & (px > 9) & (px < 31)
+    anal = finring & (qy > cy) & (px > 12) & (px < 29)
+    shape = body | tail | dors | anal
+    col = np.zeros(py.shape + (3,))
+    sh = np.clip(0.62 - (qy - cy) / ry * 0.32, 0, 1)
+    blue = np.stack([40 + 70 * sh, 70 + 110 * sh, 170 + 85 * sh], -1)
+    col[shape] = blue[shape]
+    # the black "palette" marking: a ring on the flank joined to the eye and the tail
+    ring = ((((px - 19.5) / 10.5) ** 2 + ((qy - 11.2) / 5.6) ** 2) <= 1) & \
+           ~((((px - 18.5) / 7.0) ** 2 + ((qy - 12.0) / 2.8) ** 2) <= 1)
+    stripe = (np.abs(qy - (8.6 - (px - 30) * 0.05)) < 1.0) & (px > 27) & (px < 33)
+    stripe |= (np.abs(qy - 11.5) < 1.1) & (px > 7) & (px < 10.5)
+    mark = (ring | stripe) & body
+    col[mark] = (6, 8, 16)
+    col[tail] = np.stack([235 + 0 * sh, 190 + 40 * sh, 20 + 60 * sh], -1)[tail]
+    fin_edge = (dors | anal) & ~body
+    col[fin_edge] = (30, 60, 160)
+    fe2 = fin_edge & ~ndimage.binary_erosion(fin_edge | body, iterations=2)
+    col[fe2] = (6, 8, 16)
+    pa = 0.4 + 0.5 * math.sin(phase * 2)
+    pect = (((px - 27.5) * math.cos(pa) + (qy - 14.5) * math.sin(pa)) / 2.6) ** 2 + \
+           ((-(px - 27.5) * math.sin(pa) + (qy - 14.5) * math.cos(pa)) / 1.1) ** 2 <= 1
+    col[pect & body & ~mark] = (90, 140, 240)
+    eye = np.hypot(px - 31.0, qy - 8.8) <= 1.9
+    col[eye & shape] = (4, 4, 8)
+    col[(np.hypot(px - 31.6, qy - 8.2) <= 0.6) & shape] = (255, 255, 255)
+    outl = shape & ~ndimage.binary_erosion(shape, iterations=ss // 2 + 1)
+    col[outl] = col[outl] * 0.4
+    c, a = downsample(col, shape.astype(float), fw, fh, ss)
+    return quantize(c, a, TANG_COLS, TANG0, fw, fh, reserve=(1,))
+
+def tetra_rgba(phase, xscale=1.0):
+    fw, fh, ss = 16, 8, 8
+    py, px = supersample(fw, fh, ss, xscale)
+    wag = math.sin(phase)
+    bend = 0.5 * wag * np.clip((9 - px) / 6, 0, 1) ** 1.5
+    qy = py - bend
+    cx, cy, rx, ry = 9.0, 4.0, 6.6, 2.5
+    body = ((px - cx) / rx) ** 2 + ((qy - cy) / ry) ** 2 <= 1
+    t = (3.4 - px) / 3.2
+    toff = 1.2 * wag
+    tail = (t >= 0) & (t <= 1) & (np.abs(qy - (cy + toff * t)) <= 0.8 + 2.0 * t) & \
+           ~((t > 0.75) & (np.abs(qy - (cy + toff * t)) < 0.8))
+    dors = (px > 7) & (px < 10) & (qy > cy - ry - 1.0) & (qy < cy - ry + 0.6)
+    shape = body | tail | dors
+    col = np.zeros(py.shape + (3,))
+    sil = np.clip(0.55 + (qy - cy) / ry * 0.35, 0, 1)
+    col[shape] = np.stack([150 + 90 * sil, 160 + 85 * sil, 170 + 78 * sil], -1)[shape]
+    back = body & (qy < cy - 1.2)
+    col[back] = (44, 62, 72)
+    neon = body & (np.abs(qy - (cy - 0.5)) < 0.75) & (px > 4.0) & (px < 14.5)
+    col[neon] = (40, 210, 255)
+    red = body & (np.abs(qy - (cy + 1.1)) < 0.7) & (px > 3.2) & (px < 9.5)
+    col[red] = (225, 30, 44)
+    col[tail | dors] = (120, 140, 150)
+    eye = np.hypot(px - 13.6, qy - 3.4) <= 0.95
+    col[eye & shape] = (4, 4, 8)
+    c, a = downsample(col, shape.astype(float), fw, fh, ss)
+    return quantize(c, a, TETRA_COLS, TETRA0, fw, fh, reserve=(13,))
+
+def frames_for(fn):
+    fr = [fn(2 * math.pi * k / 8) for k in range(8)]
+    fr += [fn(0.0, 0.62), fn(0.0, 0.30)]
+    return fr
+
+# ------------------------------------------------------------------ angelfish, pufferfish, catfish, crab
+EXTRA0 = 235
+EXTRA_COLS = [(200, 168, 78), (232, 200, 112), (250, 230, 156), (122, 92, 40),     # puffer tan/yellow
+              (78, 52, 24),                                                       # puffer spots
+              (92, 82, 72), (132, 120, 102), (172, 160, 136)]                     # catfish greys/browns
+for k, c in enumerate(EXTRA_COLS):
+    pal[EXTRA0 + k] = c
+# fish food flakes (milestone 5)
+FLAKE0 = 243
+FLAKE_COLS = [(226, 128, 44), (172, 84, 32), (242, 186, 78), (150, 56, 40)]
+for k, c in enumerate(FLAKE_COLS):
+    pal[FLAKE0 + k] = c
+a_, b_, c_, d_ = FLAKE0, FLAKE0 + 1, FLAKE0 + 2, FLAKE0 + 3
+FLAKES = [np.array(f, dtype=np.int32) for f in (
+    [[0, a_, b_, 0], [a_, c_, a_, 0], [0, 0, 0, 0]],
+    [[a_, b_, 0, 0], [0, a_, d_, 0], [0, 0, 0, 0]],
+    [[0, c_, 0, 0], [c_, a_, b_, 0], [0, b_, 0, 0]],
+    [[d_, a_, 0, 0], [0, 0, 0, 0], [0, 0, 0, 0]])]
+FLKW, FLKH = 4, 3
+
+def draw_flakes(img, flakes):
+    """flakes: list of (x, y, variant), drawn last, over everything"""
+    for (x, y, v) in flakes:
+        layer(img, FLAKES[v], x, y)
+
+FISHPAL_IDX = list(range(160, 208)) + list(range(EXTRA0, EXTRA0 + len(EXTRA_COLS)))
+
+def quant_any(c, a, fw, fh, idxs, reserve_black=True):
+    out = np.zeros((fh, fw), dtype=np.int32)
+    on = a >= 0.45
+    flat = c[on]
+    pc = pal[idxs].astype(float)
+    d = ((flat[:, None, :] - pc[None, :, :]) ** 2).sum(-1)
+    out[on] = np.array(idxs)[d.argmin(1)]
+    return out
+
+def angel_rgba(phase, xscale=1.0):
+    fw, fh, ss = 32, 40, 5
+    py, px = supersample(fw, fh, ss, xscale)
+    wag = math.sin(phase)
+    qy = py
+    cx, cy = 18.0, 20.0
+    body = ((px - cx) / 9.0) ** 2 + ((qy - cy) / 10.5) ** 2 <= 1
+    body |= ((px - 26.0) / 3.0) ** 2 + ((qy - 19.0) / 4.0) ** 2 <= 1
+    # tall sweeping fins (triangles), drifting with the wag
+    def tri(ax, ay, bx, by, cx_, cy_):
+        d1 = (px - bx) * (ay - by) - (ax - bx) * (qy - by)
+        d2 = (px - cx_) * (by - cy_) - (bx - cx_) * (qy - cy_)
+        d3 = (px - ax) * (cy_ - ay) - (cx_ - ax) * (qy - ay)
+        neg = (d1 < 0) | (d2 < 0) | (d3 < 0)
+        pos = (d1 > 0) | (d2 > 0) | (d3 > 0)
+        return ~(neg & pos)
+    sw = 1.2 * wag
+    dors = tri(11, 12, 25, 12, 6 + sw, 0.5)
+    anal = tri(11, 28, 25, 28, 6 + sw, 39.5)
+    tail = tri(10.5, 20, 2 + sw * 0.6, 13, 2 + sw * 0.6, 27)
+    fil = (np.abs(px - (19 - (qy - 28) * 0.25 + sw * 0.3)) < 0.6) & (qy > 27) & (qy < 38)    # pelvic filament
+    fins = dors | anal | tail | fil
+    shape = body | fins
+    col = np.zeros(py.shape + (3,))
+    sh = np.clip(0.65 - (qy - cy) / 10.5 * 0.25, 0, 1)
+    col[shape] = np.stack([200 * sh + 40, 205 * sh + 40, 210 * sh + 40], -1)[shape]
+    col[(qy < 15) & body] = (230, 220, 150)                      # yellowish crown
+    for xs_ in (12.5, 18.5, 24.0):                               # black vertical stripes
+        st_ = np.abs(px - (xs_ + (qy - cy) * 0.12)) < 1.0
+        col[st_ & shape & (qy > 2) & (qy < 38)] = (10, 10, 14)
+    col[fins & ~body] = col[fins & ~body] * 0.85
+    eye = np.hypot(px - 25.5, qy - 17.0) <= 1.6
+    col[eye & shape] = (150, 20, 20)
+    col[(np.hypot(px - 25.5, qy - 17.0) <= 0.8) & shape] = (4, 4, 8)
+    outl = shape & ~ndimage.binary_erosion(shape, iterations=ss // 2 + 1)
+    col[outl] = col[outl] * 0.45
+    c, a = downsample(col, shape.astype(float), fw, fh, ss)
+    return quant_any(c, a, fw, fh, FISHPAL_IDX)
+
+def puffer_rgba(phase, xscale=1.0):
+    fw, fh, ss = 32, 24, 5
+    py, px = supersample(fw, fh, ss, xscale)
+    wag = math.sin(phase)
+    qy = py
+    cx, cy = 18.0, 12.5
+    body = ((px - cx) / 11.5) ** 2 + ((qy - cy) / 9.8) ** 2 <= 1
+    t = (7.2 - px) / 6.0
+    tail = (t >= 0) & (t <= 1) & (np.abs(qy - (cy + 1.5 * wag * t)) <= 1.2 + 3.2 * t)
+    pa = 0.5 + 0.7 * math.sin(phase * 2)
+    pect = (((px - 22.0) * math.cos(pa) + (qy - 14.0) * math.sin(pa)) / 2.4) ** 2 + \
+           ((-(px - 22.0) * math.sin(pa) + (qy - 14.0) * math.cos(pa)) / 1.0) ** 2 <= 1
+    shape = body | tail
+    col = np.zeros(py.shape + (3,))
+    sh = np.clip(0.7 - (qy - cy) / 9.8 * 0.35, 0, 1)
+    col[shape] = np.stack([150 + 100 * sh, 120 + 105 * sh, 50 + 90 * sh], -1)[shape]
+    belly = body & (qy > cy + 3.5)
+    col[belly] = (228, 228, 236)
+    rr = np.random.default_rng(7)
+    for _ in range(26):                                          # brown spots
+        sx_, sy_ = rr.uniform(9, 27), rr.uniform(4, 15)
+        col[(np.hypot(px - sx_, qy - sy_) < 0.9) & body & ~belly] = (78, 52, 24)
+    col[tail] = (200, 168, 78)
+    col[pect & body] = (232, 200, 112)
+    eye = np.hypot(px - 25.0, qy - 8.5) <= 2.2
+    col[eye & shape] = (250, 250, 250)
+    col[(np.hypot(px - 25.6, qy - 8.7) <= 1.3) & shape] = (4, 4, 8)
+    outl = shape & ~ndimage.binary_erosion(shape, iterations=ss // 2 + 1)
+    col[outl] = col[outl] * 0.45
+    c, a = downsample(col, shape.astype(float), fw, fh, ss)
+    return quant_any(c, a, fw, fh, FISHPAL_IDX)
+
+def catfish_rgba(phase, xscale=1.0):
+    fw, fh, ss = 48, 14, 4
+    py, px = supersample(fw, fh, ss, xscale)
+    wag = math.sin(phase)
+    bend = 0.8 * wag * np.clip((24 - px) / 18, 0, 1) ** 1.5
+    qy = py - bend
+    # long body: flat belly, rounded back, broad head on the right
+    top = 6.5 - 3.6 * np.exp(-((px - 30) / 13) ** 2) + 1.5 * np.clip((14 - px) / 10, 0, 1)
+    bot = 11.6 - 1.4 * np.clip((16 - px) / 12, 0, 1)
+    body = (px > 7) & (px < 45) & (qy >= top) & (qy <= bot)
+    body &= ~((px > 42) & ((qy - 8.6) ** 2 / 9 + (px - 42) ** 2 / 9 > 1))
+    t = (8.5 - px) / 7.5
+    tail = (t >= 0) & (t <= 1) & (np.abs(qy - (8.6 + 1.6 * wag * t)) <= 1.0 + 3.0 * t)
+    dors = (px > 26) & (px < 31) & (qy < top + 0.5) & (qy > top - 3.2 + (px - 26) * 0.5)
+    barb = ((np.abs(qy - (10.5 + (px - 44) * 0.55)) < 0.45) & (px > 43) & (px < 48)) | \
+           ((np.abs(qy - (9.5 - (px - 44) * 0.15)) < 0.45) & (px > 43) & (px < 48))
