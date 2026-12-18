@@ -1,0 +1,714 @@
+    shape = body | tail | dors | barb
+    col = np.zeros(py.shape + (3,))
+    sh = np.clip(0.55 - (qy - 8.5) / 4 * 0.3, 0, 1)
+    col[shape] = np.stack([70 + 110 * sh, 62 + 100 * sh, 54 + 85 * sh], -1)[shape]
+    rr = np.random.default_rng(9)
+    for _ in range(30):
+        sx_, sy_ = rr.uniform(9, 42), rr.uniform(5, 10)
+        col[(np.hypot(px - sx_, qy - sy_) < 0.8) & body] = (60, 50, 42)
+    col[body & (qy > bot - 1.5)] = (172, 160, 136)
+    col[barb] = (92, 82, 72)
+    eye = np.hypot(px - 40.5, qy - 7.0) <= 1.0
+    col[eye & shape] = (4, 4, 8)
+    outl = shape & ~ndimage.binary_erosion(shape, iterations=ss // 2)
+    col[outl & ~barb] = col[outl & ~barb] * 0.5
+    c, a = downsample(col, shape.astype(float), fw, fh, ss)
+    return quant_any(c, a, fw, fh, FISHPAL_IDX)
+
+def crab_rgba(phase, xscale=1.0):
+    fw, fh, ss = 24, 14, 6
+    py, px = supersample(fw, fh, ss, 1.0)
+    body = ((px - 12) / 7.5) ** 2 + ((py - 7.2) / 3.6) ** 2 <= 1
+    claws = (np.hypot(px - 2.6, py - 4.0) <= 2.2) | (np.hypot(px - 21.4, py - 4.0) <= 2.2)
+    arms = ((np.abs(py - (6.5 - (12 - np.abs(px - 12)) * 0)) < 0.8) & (np.abs(px - 12) > 6.5) & (np.abs(px - 12) < 9.5))
+    stalks = ((np.abs(px - 10) < 0.5) | (np.abs(px - 14) < 0.5)) & (py > 2.2) & (py < 4.5)
+    eyes = (np.hypot(px - 10, py - 2.0) <= 0.9) | (np.hypot(px - 14, py - 2.0) <= 0.9)
+    legs = np.zeros(py.shape, bool)
+    for k, lx in enumerate((6.5, 9.0, 11.5)):
+        for sgn in (-1, 1):
+            ph = phase + k * 2.1 + (0 if sgn < 0 else math.pi)
+            lift = 0.9 * max(0.0, math.sin(ph))
+            x0 = 12 + sgn * (12 - lx) * 0.55
+            x1 = 12 + sgn * (12 - lx + 3.0 + 0.8 * math.cos(ph))
+            y0, y1 = 9.0, 13.3 - lift
+            tt = np.clip(((px - x0) * (x1 - x0) + (py - y0) * (y1 - y0)) / ((x1 - x0) ** 2 + (y1 - y0) ** 2), 0, 1)
+            dd = np.hypot(px - (x0 + tt * (x1 - x0)), py - (y0 + tt * (y1 - y0)))
+            legs |= dd < 0.55
+    shape = body | claws | arms | stalks | eyes | legs
+    col = np.zeros(py.shape + (3,))
+    sh = np.clip(0.75 - (py - 7) / 4 * 0.4, 0, 1)
+    col[shape] = np.stack([255 * (0.5 + 0.5 * sh), 120 * (0.3 + 0.7 * sh), 20 * sh], -1)[shape]
+    col[body & (np.abs(px - 12) < 1.2)] = (255, 255, 255)        # a white band, clownfish style
+    col[legs & ~body] = (168, 60, 0)
+    col[eyes] = (4, 4, 8)
+    outl = shape & ~ndimage.binary_erosion(shape, iterations=ss // 2)
+    col[outl & ~eyes] = col[outl & ~eyes] * 0.45
+    c, a = downsample(col, shape.astype(float), fw, fh, ss)
+    return quantize(c, a, FISH_COLS, FISH0, fw, fh, reserve=(12,))
+
+def crab_frames():
+    fr = [crab_rgba(2 * math.pi * k / 8) for k in range(8)]
+    return fr + [fr[0], fr[0]]          # crabs walk sideways: no turn frames
+
+SPECIES = ["clownfish", "bluetang", "neontetra", "angelfish", "pufferfish", "catfish", "crab"]
+species_frames = {"clownfish": fish_frames, "bluetang": frames_for(tang_rgba), "neontetra": frames_for(tetra_rgba),
+                  "angelfish": frames_for(angel_rgba), "pufferfish": frames_for(puffer_rgba),
+                  "catfish": frames_for(catfish_rgba), "crab": crab_frames()}
+SPW = {"clownfish": (32, 18), "bluetang": (40, 24), "neontetra": (16, 8),
+       "angelfish": (32, 40), "pufferfish": (32, 24), "catfish": (48, 14), "crab": (24, 14)}
+
+# ------------------------------------------------------------------ scenes
+# Full-screen layers for each centrepiece, drawn for the RIGHT-hand placement.
+# The left-hand placement is the exact mirror image (x -> 335 - x); the
+# engine mirrors the sprites with the blitter and the fish path in code.
+sfront = np.zeros((H, W), dtype=np.int32)
+sfront[SY0:SY0 + SH, SX0:SX0 + SW] = front
+SBX0, SBY0, SBW, SBH = 136, 30, 200, 198      # ship back layer box
+assert not sback[:SBY0].any() and not sback[SBY0 + SBH:].any()
+assert not sback[:, :SBX0].any() and not sback[:, SBX0 + SBW:].any()
+assert not afront[:, :AX0].any() and not afront[:, AX0 + AW:].any() and not afront[:AY0].any()
+assert not aback[:, :AX0].any() and not aback[:, AX0 + AW:].any() and not aback[:AY0].any()
+
+SCENES = {
+    "ship": dict(back=sback, front=sfront,
+                 backbox=(SBX0, SBY0, SBW, SBH), frontbox=(SX0, SY0, SW, SH)),
+    "arch": dict(back=aback, front=afront,
+                 backbox=(AX0, AY0, AW, AH), frontbox=(AX0, AY0, AW, AH)),
+    "none": None,
+}
+CFGS = [("ship", 0), ("ship", 1), ("arch", 0), ("arch", 1), ("none", 0)]   # side 0 = right, 1 = left
+
+coral_full = np.zeros((H, W), dtype=np.int32)
+coral_full[CY0:CY0 + CH, CX0:CX0 + CW] = coral
+
+def layer(img, sprite, ox, oy):
+    h_, w_ = sprite.shape
+    reg = img[oy:oy + h_, ox:ox + w_]
+    m_ = sprite != 0
+    reg[m_] = sprite[m_]
+
+def over(img, full):
+    m_ = full != 0
+    img[m_] = full[m_]
+
+def scene_layers(scene, side):
+    sc = SCENES[scene]
+    if not sc:
+        return None, None
+    back, front_ = sc["back"], sc["front"]
+    if side:
+        back, front_ = back[:, ::-1], front_[:, ::-1]
+    return back, front_
+
+def to_rgb(img, rock_variant=0, gravel_variant=None):
+    if gravel_variant is None:
+        gravel_variant = rock_variant
+    pp_ = pal.copy()
+    pp_[ROCK0:ROCK0 + NROCK] = rock_tables[rock_variant]
+    pp_[SAND0:SAND0 + NSAND] = gravel_tables[gravel_variant]
+    return pp_[img].astype(np.uint8)
+
+def compose_multi(cfg, fish, rock_variant=0, as_index=False):
+    """Reference picture by plain layering. fish: list of (species, x, y, frame, face_left, depth)
+    in drawing order (index order). Behind fish, then the centrepiece back layer, then fish
+    inside/through, then the front layer, then fish in front, then the foreground coral."""
+    scene, side = CFGS[cfg]
+    back, front_ = scene_layers(scene, side)
+    img = bg.copy()
+    def draw(d):
+        for (sp, x, y, fr, left, dep) in fish:
+            if dep == d:
+                spr = species_frames[SPECIES[sp]][fr]
+                layer(img, spr[:, ::-1] if left else spr, x, y)
+    draw(2)
+    if back is not None:
+        over(img, back)
+    draw(1)
+    if front_ is not None:
+        over(img, front_)
+    draw(0)
+    over(img, coral_full)
+    return img if as_index else to_rgb(img, rock_variant)
+# ------------------------------------------------------------------ fish behaviour data
+# The roster is built by the engine from the counts chosen on the management
+# page: individual fish (3 to 7) plus an optional school of 5 neon tetras.
+MAXFISH = 12
+FOLLOW_OFS = [(-14, -6), (-14, 7), (-28, -2), (-26, 10)]   # school members, top-left, leader facing right
+# drawing order (later = in front at the same depth): bottom dwellers first
+ROSTER_ORDER = ["crab", "catfish", "angelfish", "pufferfish", "clownfish", "bluetang"]
+COUNT_MAX = {"clownfish": 3, "bluetang": 2, "angelfish": 2, "pufferfish": 2, "catfish": 1, "crab": 2}
+DEFAULT_COUNTS = {"clownfish": 1, "bluetang": 1, "angelfish": 0, "pufferfish": 0, "catfish": 0, "crab": 0}
+
+def fx88(v):
+    return int(round(v * 256))
+
+SPECIES_PARAMS = {
+    # vmax px/frame, accel px/frame^2, centre-y band, hover mask, wants to visit
+    # the centrepiece (chance per hover, of 256), may hide by the coral, no facing (crab)
+    "clownfish":  dict(vmax=1.2, acc=0.047, ymin=40, ymax=186, hov=127, visp=56, coral=1, noface=0),
+    "bluetang":   dict(vmax=1.0, acc=0.040, ymin=40, ymax=180, hov=127, visp=56, coral=0, noface=0),
+    "neontetra":  dict(vmax=1.4, acc=0.060, ymin=50, ymax=170, hov=63,  visp=0,  coral=1, noface=0),
+    "angelfish":  dict(vmax=0.8, acc=0.030, ymin=50, ymax=160, hov=127, visp=40, coral=0, noface=0),
+    "pufferfish": dict(vmax=0.7, acc=0.030, ymin=60, ymax=180, hov=127, visp=120, coral=1, noface=0),
+    "catfish":    dict(vmax=0.6, acc=0.020, ymin=194, ymax=199, hov=255, visp=0, coral=0, noface=0),
+    "crab":       dict(vmax=0.35, acc=0.020, ymin=215, ymax=217, hov=255, visp=0, coral=0, noface=1),
+}
+FOLLOW_VMAX, FOLLOW_ACC = 2.0, 0.094
+CORAL_SPOT = (36, 195)
+
+# Visit routes, centre coordinates for the right-hand placement (mirrored in code
+# for the left: cx -> 336 - cx). Each step: (cx, cy, depth, hover, vmax).
+# The depth of a step applies from the moment the fish leaves the previous point.
+ROUTES = {
+    "ship": [
+        (306, 196, 0, 20, 1.0),     # below the bow
+        (282, 176, 0, 30, 0.6),     # in the bow hole
+        (210, 176, 1, 70, 0.6),     # inside, at the window
+        (166, 176, 1, 20, 0.6),     # looking out of the stern hole
+        (120, 158, 0, 0, 0.9),      # out again
+    ],
+    "arch": [
+        (120, 168, 0, 15, 0.9),     # beside the arch
+        (234, 184, 2, 50, 0.6),     # behind it, seen through the far opening
+        (234, 184, 1, 40, 0.5),     # into the opening
+        (222, 184, 0, 0, 0.6),      # out towards the viewer
+        (150, 120, 0, 0, 1.2),
+    ],
+    "arch_low": [                   # same visit a little lower, for the blue tang
+        (120, 168, 0, 15, 0.9),
+        (234, 189, 2, 50, 0.6),
+        (234, 189, 1, 40, 0.5),
+        (222, 192, 0, 0, 0.6),
+        (150, 120, 0, 0, 1.2),
+    ],
+}
+
+# safety: every depth change on a route happens at a point where no part of
+# any frame of any fish allowed on that route (either facing, +-1 px bob)
+# touches the centrepiece layers that change order.
+def check_route(scene, rt, species_ok):
+    for side in (0, 1):
+        back, front_ = scene_layers(scene, side)
+        prev_depth = 0
+        prev_pt = None
+        for k, (cx, cy, dep, hov, vm) in enumerate(rt):
+            if dep != prev_depth:
+                assert prev_pt is not None, "first step must be at depth 0"
+                pcx, pcy = prev_pt
+                if side:
+                    pcx = W - pcx
+                for sp in species_ok:
+                    fw_, fh_ = SPW[SPECIES[sp]]
+                    for fr in species_frames[SPECIES[sp]]:
+                        for left in (False, True):
+                            spr = fr[:, ::-1] if left else fr
+                            for bob in (0,):          # no hover bob while on a route
+                                x = pcx - fw_ // 2
+                                y = pcy - fh_ // 2 + bob
+                                m = np.zeros((H, W), bool)
+                                m[y:y + fh_, x:x + fw_] = spr != 0
+                                layers = []
+                                lo, hi = sorted((prev_depth, dep))
+                                if lo == 0 or hi == 2:
+                                    pass
+                                # layers between the two depths must not cover the fish
+                                between = []
+                                if {prev_depth, dep} & {2} and {prev_depth, dep} & {1, 0}:
+                                    between.append(back)
+                                if {prev_depth, dep} & {1, 2} and {prev_depth, dep} & {0}:
+                                    between.append(front_)
+                                for L_ in between:
+                                    if (m & (L_ != 0)).any():
+                                        return False
+            prev_depth = dep
+            prev_pt = (cx, cy)
+        assert prev_depth == 0, "routes must end in front"
+        for (cx, cy, dep, hov, vm) in rt:
+            for sp in species_ok:
+                fw_, fh_ = SPW[SPECIES[sp]]
+                x = (W - cx if side else cx) - fw_ // 2
+                y = cy - fh_ // 2
+                if not (0 <= x <= W - fw_ and 0 <= y - 1 and y + fh_ + 1 <= H):
+                    return False
+                if y + fh_ > sand_top(np.array([x + fw_ // 2]))[0] + 4:     # would sink into the gravel
+                    return False
+    return True
+
+# which species can safely take each route (checked for every frame, both
+# facings, both sides of the tank)
+ROUTE_FOR = {}          # (centrepiece, species) -> route name or None
+for sp, nm in enumerate(SPECIES):
+    for scene, variants in (("ship", ["ship"]), ("arch", ["arch", "arch_low"])):
+        ROUTE_FOR[(scene, nm)] = None
+        if SPECIES_PARAMS[nm]["visp"]:
+            for rn in variants:
+                if check_route(scene, ROUTES[rn], [sp]):
+                    ROUTE_FOR[(scene, nm)] = rn
+                    break
+print("visit routes:", {f"{nm}/{sc}": r for (sc, nm), r in ROUTE_FOR.items() if r})
+
+# ------------------------------------------------------------------ management page
+# A panel drawn over the tank by the blitter: solid fills plus anti-aliased
+# text from a DejaVu Sans glyph set in VRAM. Text pixels are TEXT0+level
+# (level 1..7); XOR $38 moves them to the highlight ramp at TEXT0+8.
+from PIL import ImageFont
+TEXT0 = 216                 # 216-223 text ramp, 224-231 highlight ramp
+UI_FILL, UI_BORDER = 232, 233
+UI_COLS = {UI_FILL: (12, 26, 52), UI_BORDER: (96, 160, 210)}
+for k, c in UI_COLS.items():
+    pal[k] = c
+def blend(a, b, t):
+    return tuple(round(a[j] + (b[j] - a[j]) * t) for j in range(3))
+for l in range(8):
+    pal[TEXT0 + l] = blend(UI_COLS[UI_FILL], (236, 240, 246), l / 7)
+    pal[TEXT0 + 8 + l] = blend(UI_COLS[UI_FILL], (255, 214, 90), l / 7)
+UI_FIXED0, UI_FIXED1 = TEXT0, UI_BORDER + 1      # not dimmed by the lighting
+SELXOR = 0x38
+assert (TEXT0 ^ SELXOR) == TEXT0 + 8
+
+FONT = ImageFont.truetype("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", 10)
+asc_, desc_ = FONT.getmetrics()
+GH = asc_ + desc_
+glyphs = []
+for ch in range(32, 127):
+    gw = max(1, int(math.ceil(FONT.getlength(chr(ch)))))
+    im = Image.new("L", (gw + 3, GH), 0)
+    ImageDraw.Draw(im).text((0, 0), chr(ch), font=FONT, fill=255)
+    a = np.array(im)[:, :gw].astype(float) / 255
+    lv = np.clip(np.round(a * 7), 0, 7).astype(int)
+    g_ = np.where(lv > 0, TEXT0 + lv, 0)
+    glyphs.append(g_)
+GW = [g_.shape[1] for g_ in glyphs]
+
+def text_width(t):
+    return sum(GW[ord(c) - 32] for c in t)
+
+# panel layout
+# below the rippling surface lines and inside the TV's safe area
+PX0, PY0, PW, PH = 40, 18, 256, 203
+ROWH, ROW0 = 12, PY0 + 19          # (glyph rows 0, 1 and 12 are always empty)
+LABX, VALX, MARKX = PX0 + 18, PX0 + 140, PX0 + 7
+TITLE = "Fish Tank"
+FOOTER = "SELECT: done"
+SPLIT_Y = PY0 + 16
+TITLE_X, TITLE_Y = PX0 + 8, PY0 + 2
+# settings block: what the config file holds (after a 3-byte header)
+SET_NAMES = ["cent", "side", "rock", "gravel", "light", "bubbles", "sound",
+             "clownfish", "bluetang", "angelfish", "pufferfish", "catfish", "crab", "tetras"]
+COLOURS = ["Grey", "Sandstone", "Red", "Slate"]
+MENU = [  # label, setting index, kind (0 = cycle, 1 = fish count), values
+    ("Centrepiece", 0, 0, ["Pirate ship", "Rock arch", "None"]),
+    ("Position", 1, 0, ["Right", "Left"]),
+    ("Rocks & arch", 2, 0, COLOURS),
+    ("Gravel colour", 3, 0, COLOURS),
+    ("Lighting", 4, 0, ["Day", "Dusk", "Night", "Auto"]),
+    ("Bubbles", 5, 0, ["Off", "On"]),
+    ("Sound", 6, 0, ["Off", "On"]),
+    ("Clownfish", 7, 1, ["0", "1", "2", "3"][:COUNT_MAX["clownfish"] + 1]),
+    ("Blue tang", 8, 1, ["0", "1", "2", "3"][:COUNT_MAX["bluetang"] + 1]),
+    ("Angelfish", 9, 1, ["0", "1", "2", "3"][:COUNT_MAX["angelfish"] + 1]),
+    ("Pufferfish", 10, 1, ["0", "1", "2", "3"][:COUNT_MAX["pufferfish"] + 1]),
+    ("Catfish", 11, 1, ["0", "1", "2", "3"][:COUNT_MAX["catfish"] + 1]),
+    ("Crab", 12, 1, ["0", "1", "2", "3"][:COUNT_MAX["crab"] + 1]),
+    ("Neon tetras", 13, 0, ["Off", "School of 5"]),
+    ("Save settings", 14, 2, ["Fire to save", "Saved", "Disk error"]),
+]
+NROWS = len(MENU)
+assert ROW0 + NROWS * ROWH <= PY0 + PH - 3
+FOOT_Y = TITLE_Y                   # the hint sits at the right of the title line
+FOOT_X = PX0 + PW - 8
+DEFAULT_SET = [0, 0, 0, 0, 0, 1, 0] + [DEFAULT_COUNTS[n] for n in
+               ["clownfish", "bluetang", "angelfish", "pufferfish", "catfish", "crab"]] + [0]
+COUNT_SET = {"clownfish": 7, "bluetang": 8, "angelfish": 9, "pufferfish": 10, "catfish": 11, "crab": 12}
+MIN_IND, MAX_IND = 1, 7
+for row in MENU:
+    for v in row[3]:
+        assert LABX + text_width(row[0]) < VALX - 4 and VALX + text_width(v) < PX0 + PW - 6, (row, v)
+assert text_width(FOOTER) < PW - 8
+
+def render_panel(img, sel, settings, rows=None):
+    """Reference: what the engine draws (into an index image)."""
+    def fill(x0, y0, w_, h_, c):
+        img[y0:y0 + h_, x0:x0 + w_] = c
+    def text(x, y, t, hi=False):
+        for ch in t:
+            g_ = glyphs[ord(ch) - 32]
+            if hi:
+                g_ = np.where(g_ > 0, g_ ^ SELXOR, 0)
+            reg = img[y:y + GH, x:x + g_.shape[1]]
+            m_ = g_ != 0
+            reg[m_] = g_[m_]
+            x += g_.shape[1]
+    if rows is None:
+        fill(PX0, PY0, PW, PH, UI_BORDER)
+        fill(PX0 + 2, PY0 + 2, PW - 4, PH - 4, UI_FILL)
+        text(TITLE_X, TITLE_Y, TITLE)
+        fill(PX0 + 6, SPLIT_Y, PW - 12, 1, UI_BORDER)
+        text(FOOT_X - text_width(FOOTER), FOOT_Y, FOOTER)
+        rows = range(NROWS)
+    for r in rows:
+        y = ROW0 + r * ROWH
+        fill(PX0 + 3, y, PW - 6, ROWH, UI_FILL)
+        lab, si, kind, vals = MENU[r]
+        hi = r == sel
+        if hi:
+            text(MARKX, y, ">", True)
+        text(LABX, y, lab, hi)
+        text(VALX, y, vals[settings[si]], hi)
+    return img
+
+# ------------------------------------------------------------------ VRAM image
+VRAM = bytearray(512 * 1024)
+BUFA, BUFB = 0x00000, 0x13B00
+WORKBG = 0x27600          # composed background, copied every frame
+BASEBG = 0x3B100          # clean background (no centrepiece)
+addr = BASEBG + W * H
+def alloc(n):
+    global addr
+    a = addr
+    addr += n
+    return a
+SHIPBACKV = alloc(SBW * SBH)
+SHIPFRONTV = alloc(SW * SH)
+ARCHBACKV = alloc(AW * AH)
+ARCHFRONTV = alloc(AW * AH)
+frame_addr = []
+FISHV = addr
+for nm in SPECIES:
+    fw_, fh_ = SPW[nm]
+    for f in species_frames[nm]:
+        frame_addr.append(alloc(fw_ * fh_))
+CORALV = alloc(CW * CH)
+glyph_addr = []
+for g_ in glyphs:
+    glyph_addr.append(alloc(g_.size))
+HOFS = addr - glyph_addr[0]          # highlighted copy of the glyphs follows
+for g_ in glyphs:
+    alloc(g_.size)
+FLKV = alloc(FLKW * FLKH * len(FLAKES))
+LOAD_END = addr
+XDLV = 0x7E000            # XDL A +0, B +$100; scene builders +$200 + cfg*$100
+BUILDV = 0x7E200
+LISTV = 0x7F000           # frame list A +0, B +$400 (built every frame by the 6502)
+LISTB_OFF = 0x400
+assert addr <= XDLV, hex(addr)
+
+def put(a, arr):
+    b = np.ascontiguousarray(arr).astype(np.uint8).tobytes()
+    VRAM[a:a + len(b)] = b
+    return len(b)
+
+def box(full, bx):
+    x0, y0, w_, h_ = bx
+    return full[y0:y0 + h_, x0:x0 + w_]
+
+put(BASEBG, bg)
+put(SHIPBACKV, box(sback, (SBX0, SBY0, SBW, SBH)))
+put(SHIPFRONTV, front)
+put(ARCHBACKV, box(aback, (AX0, AY0, AW, AH)))
+put(ARCHFRONTV, box(afront, (AX0, AY0, AW, AH)))
+k = 0
+for nm in SPECIES:
+    for f in species_frames[nm]:
+        put(frame_addr[k], f)
+        k += 1
+put(CORALV, coral)
+for k_, f_ in enumerate(FLAKES):
+    put(FLKV + k_ * FLKW * FLKH, f_)
+for a_, g_ in zip(glyph_addr, glyphs):
+    put(a_, g_)
+    put(a_ + HOFS, np.where(g_ > 0, g_ ^ SELXOR, 0))
+
+GMON, OVOFF, RPTL, OVADR, ATT, END = 0x0002, 0x0004, 0x0020, 0x0040, 0x0800, 0x8000
+OVPRI = 0xF0              # overlay in front of the playfields, behind players (bubbles)
+def xdl(buf):
+    """One entry per line for the top SURF lines (each gets its own start
+    address for the ripple), then the rest of the picture in one entry.
+    Returns the bytes and the offsets of the SURF address fields."""
+    b = bytearray()
+    ofs = []
+    for i in range(SURF):
+        ctrl = OVADR | (GMON | ATT if i == 0 else 0)
+        b += ctrl.to_bytes(2, "little")
+        ofs.append(len(b))
+        b += (buf + i * W).to_bytes(3, "little") + W.to_bytes(2, "little")
+        if i == 0:
+            b += bytes([0x12, OVPRI])     # wide (336), palette 1
+    b += (RPTL | OVADR).to_bytes(2, "little")
+    b += bytes([H - SURF - 1])
+    b += (buf + SURF * W).to_bytes(3, "little") + W.to_bytes(2, "little")
+    b += (OVOFF | END).to_bytes(2, "little")
+    return b, ofs
+XDL_OFS = None
+for i, buf in enumerate((BUFA, BUFB)):
+    x_, XDL_OFS = xdl(buf)
+    assert len(x_) <= 0x100
+    VRAM[XDLV + i * 0x100: XDLV + i * 0x100 + len(x_)] = x_
+
+def bcb(src, sstep, sstepx, dst, dstep, w, h, andm, xorm, ctrl):
+    b = bytearray()
+    b += src.to_bytes(3, "little") + (sstep & 0xFFFF).to_bytes(2, "little") + bytes([sstepx & 0xFF])
+    b += dst.to_bytes(3, "little") + (dstep & 0xFFFF).to_bytes(2, "little") + bytes([1])
+    b += (w - 1).to_bytes(2, "little") + bytes([h - 1])
+    b += bytes([andm, xorm, 0, 0, 0, ctrl])
+    assert len(b) == 21
+    return b
+
+NEXT = 8
+FRAME_SLOTS = 47          # background copy + up to 47 blits per frame
+for i, buf in enumerate((BUFA, BUFB)):        # each frame list starts with the background copy
+    b0 = bcb(WORKBG, W, 1, buf, W, W, H, 0xFF, 0, 0 | NEXT)
+    base_ = LISTV + i * LISTB_OFF
+    VRAM[base_: base_ + 21] = b0
+    for k in range(1, FRAME_SLOTS + 1):       # the fields the 6502 never changes
+        VRAM[base_ + 21 * k: base_ + 21 * k + 21] = bcb(ZEROV if False else 0, 0, 1, 0, W, 1, 1, 0xFF, 0, 1)
+    assert 21 * (FRAME_SLOTS + 1) <= LISTB_OFF
+
+def sprite_blit(src, bx, dst, dstep, dx0, dy0, mirror, mode):
+    x0, y0, w_, h_ = bx
+    if mirror:
+        return bcb(src + w_ - 1, w_, -1, dst + dy0 * dstep + dx0, dstep, w_, h_, 0xFF, 0, mode)
+    return bcb(src, w_, 1, dst + dy0 * dstep + dx0, dstep, w_, h_, 0xFF, 0, mode)
+
+def mx(bx, side):
+    x0, y0, w_, h_ = bx
+    return (W - x0 - w_) if side else x0
+
+cfg_desc = []
+for c, (scene, side) in enumerate(CFGS):
+    items = [bcb(BASEBG, W, 1, WORKBG, W, W, H, 0xFF, 0, 0)]
+    front_desc = back_desc = (0, 0, 0, 0, 0, 0)
+    if scene != "none":
+        sc = SCENES[scene]
+        bsrc = SHIPBACKV if scene == "ship" else ARCHBACKV
+        fsrc = SHIPFRONTV if scene == "ship" else ARCHFRONTV
+        bb, fb = sc["backbox"], sc["frontbox"]
+        items.append(sprite_blit(bsrc, bb, WORKBG, W, mx(bb, side), bb[1], side, 1))
+        items.append(sprite_blit(fsrc, fb, WORKBG, W, mx(fb, side), fb[1], side, 1))
+        # the engine clips straight from these sprites (reading them
+        # backwards when the centrepiece is on the left)
+        front_desc = (mx(fb, side), fb[1], fb[2], fb[3], fsrc, side)
+        back_desc = (mx(bb, side), bb[1], bb[2], bb[3], bsrc, side)
+    items.append(bcb(CORALV, CW, 1, WORKBG + CY0 * W + CX0, W, CW, CH, 0xFF, 0, 1))
+    lst = bytearray()
+    for kk, it in enumerate(items):
+        it = bytearray(it)
+        if kk < len(items) - 1:
+            it[20] |= NEXT
+        lst += it
+    assert len(lst) <= 0x100
+    a_ = BUILDV + c * 0x100
+    VRAM[a_:a_ + len(lst)] = lst
+    cfg_desc.append((front_desc, back_desc))
+
+load_banks = sorted({a // 4096 for a in range(BASEBG, LOAD_END)} | {XDLV // 4096, LISTV // 4096})
+with open(os.path.join(OUT, "vram4.bin"), "wb") as f:
+    for bk in load_banks:
+        f.write(VRAM[bk * 4096:(bk + 1) * 4096])
+import lz
+packed, pk_ofs = bytearray(), 0
+with open(os.path.join(OUT, "vramload4.inc"), "w") as f:
+    f.write("; generated by gen.py: load VRAM through the MEMAC window, 4K at a time;\n")
+    f.write("; most chunks are packed (lz.py) and unpacked straight into VBXE memory\n")
+    for kk, bk in enumerate(load_banks):
+        raw_ = bytes(VRAM[bk * 4096:(bk + 1) * 4096])
+        p_ = lz.pack(raw_)
+        assert lz.unpack(p_) == raw_
+        f.write(f"        org nextbank\n        dta ${bk:02X}\n")
+        if len(p_) < 4096:
+            f.write(f"        org $8000\n        ins 'vramlz.bin',{len(packed)},{len(p_)}\n        ini dpk\n")
+            packed += p_
+        else:
+            f.write(f"        org $8000\n        ins 'vramlz.bin',{len(packed)},4096\n        ini cpbk\n")
+            packed += raw_
+with open(os.path.join(OUT, "vramlz.bin"), "wb") as f:
+    f.write(packed)
+print("VRAM load data:", len(load_banks) * 4096, "bytes, packed", len(packed))
+
+# ------------------------------------------------------------------ milestone 3 data
+RIPPLE = np.zeros((64, SURF), dtype=int)
+for ph in range(64):
+    for i in range(SURF):
+        A = 2.0 * (1 - i / SURF)
+        RIPPLE[ph, i] = int(round(A * (1 + math.sin(ph * 2 * math.pi / 64 + i * 0.55))))
+assert RIPPLE.min() >= 0 and RIPPLE.max() <= 4
+SCALE = np.array([[min(255, round(c * 2 * l / 15)) for c in range(128)] for l in range(16)], dtype=int)
+# (R, G, B normal, R, G, B glow, bubble colour register value)
+LIGHTS = [
+    (15, 15, 15, 15, 15, 15, 0x9E),    # day
+    (13, 9, 7, 14, 11, 10, 0x2A),      # dusk: warm, coral a little brighter
+    (3, 4, 7, 11, 7, 13, 0x92),        # night: dim and blue, coral glows
+]
+BSHAPES = [
+    [0b01000000, 0b10100000, 0b01000000],                                   # small
+    [0b01100000, 0b10010000, 0b10010000, 0b01100000],                       # medium
+    [0b00111000, 0b01000100, 0b10000010, 0b10000010, 0b01000100, 0b00111000],  # large
+]
+BMAXS = [4, 3, 1]                  # how far each can be shifted right inside the byte
+BWOB = [int(round(2 + 2 * math.sin(i * 2 * math.pi / 32))) for i in range(32)]   # 0..4
+
+def lit_palette(level, master):
+    """What the engine writes for lighting 'level' (index into LIGHTS) and spark phase 0."""
+    L_ = LIGHTS[level]
+    out = np.zeros((256, 3), dtype=int)
+    for i in range(256):
+        lv = L_[3:6] if PINK0 <= i < ORNG0 + NORNG else L_[0:3]
+        c = master[i]
+        out[i] = [SCALE[lv[j], c[j] >> 1] for j in range(3)]
+    return out
+
+# ------------------------------------------------------------------ tables for the engine
+def dtalist(vals):
+    return "\n".join("        dta " + ",".join(f"${v & 255:02X}" for v in vals[i:i + 16])
+                     for i in range(0, len(vals), 16))
+
+def lohi(name, vals):
+    return f"{name}l\n" + dtalist([v & 255 for v in vals]) + f"\n{name}h\n" + dtalist([(v >> 8) & 255 for v in vals]) + "\n"
+
+with open(os.path.join(OUT, "tables4.inc"), "w") as f:
+    f.write("; generated by gen.py for tank4.asm\n")
+    f.write(f"SCRW    = {W}\nSCRH    = {H}\nBUFB    = ${BUFB:06X}\nXDLV    = ${XDLV:06X}\n")
+    f.write(f"BUILDV  = ${BUILDV:06X}\nLISTV   = ${LISTV:06X}\nLISTBOFF = ${LISTB_OFF:04X}\n")
+    f.write(f"MAXFISH = {MAXFISH}\nNCFG    = {len(CFGS)}\nNSPEC   = {len(SPECIES)}\n")
+    f.write(f"CORALCX = {CORAL_SPOT[0]}\nCORALCY = {CORAL_SPOT[1]}\n")
+    f.write(f"CORX1   = {CX0 + CW}\nCORY0   = {CY0}\nFSLOTS  = {FRAME_SLOTS}\n\n")
+    f.write(f"FLKV    = ${FLKV:06X}\nFLKW    = {FLKW}\nFLKH    = {FLKH}\n\n")
+    ys = [y * W for y in range(H)]
+    f.write("ylo\n" + dtalist([v & 255 for v in ys]) + "\n")
+    f.write("ymid\n" + dtalist([(v >> 8) & 255 for v in ys]) + "\n")
+    f.write("yhi\n" + dtalist([(v >> 16) & 255 for v in ys]) + "\n")
+    f.write("; frame addresses: species*10 + frame\n")
+    f.write("flo\n" + dtalist([v & 255 for v in frame_addr]) + "\n")
+    f.write("fmid\n" + dtalist([(v >> 8) & 255 for v in frame_addr]) + "\n")
+    f.write("fhi\n" + dtalist([(v >> 16) & 255 for v in frame_addr]) + "\n")
+    f.write("; species: " + ", ".join(f"{i}={n}" for i, n in enumerate(SPECIES)) + "\n")
+    cols = {k: [] for k in ["spw", "sph", "sphw", "sphh", "spvl", "spvh", "spacc", "spxmin", "spxhr",
+                            "spymin", "spyr", "sphov", "spfrb", "spvp", "spcor", "spmxl", "spmxh", "spmy", "spnf"]}
+    for s_, nm in enumerate(SPECIES):
+        fw_, fh_ = SPW[nm]
+        P = SPECIES_PARAMS[nm]
+        cols["spw"].append(fw_); cols["sph"].append(fh_)
+        cols["sphw"].append(fw_ // 2); cols["sphh"].append(fh_ // 2)
+        cols["spvl"].append(fx88(P["vmax"]) & 255); cols["spvh"].append(fx88(P["vmax"]) >> 8)
+        cols["spacc"].append(max(1, fx88(P["acc"])))
+        cols["spxmin"].append(fw_ // 2 + 4); cols["spxhr"].append((W - fw_ - 8) // 2)
+        cols["spymin"].append(P["ymin"]); cols["spyr"].append(max(1, P["ymax"] - P["ymin"]))
+        cols["sphov"].append(P["hov"]); cols["spfrb"].append(s_ * 10)
+        cols["spvp"].append(P["visp"]); cols["spcor"].append(P["coral"])
+        cols["spmxl"].append((W - fw_) & 255); cols["spmxh"].append((W - fw_) >> 8)
+        cols["spmy"].append(H - fh_); cols["spnf"].append(P["noface"])
+    for k_, v in cols.items():
+        f.write(k_ + "\n" + dtalist(v) + "\n")
+    f.write(f"FOLVL   = {fx88(FOLLOW_VMAX) & 255}\nFOLVH   = {fx88(FOLLOW_VMAX) >> 8}\nFOLACC  = {fx88(FOLLOW_ACC)}\n")
+    f.write("folx\n" + dtalist([o[0] for o in FOLLOW_OFS]) + "\nfoly\n" + dtalist([o[1] for o in FOLLOW_OFS]) + "\n")
+    f.write(f"TETRA   = {SPECIES.index('neontetra')}\n")
+    f.write("; roster build order (drawing order) and where each count lives in the settings\n")
+    f.write("rostsp\n" + dtalist([SPECIES.index(n) for n in ROSTER_ORDER]) + "\n")
+    f.write("rostset\n" + dtalist([COUNT_SET[n] for n in ROSTER_ORDER]) + "\n")
+    f.write(f"NROST   = {len(ROSTER_ORDER)}\n")
+    # routes: 7 bytes per step
+    for nm, rt in ROUTES.items():
+        f.write(f"route_{nm}\n")
+        for (cx, cy, dep, hov, vm) in rt:
+            f.write(dtalist([cx & 255, cx >> 8, cy, dep, hov, fx88(vm) & 255, fx88(vm) >> 8]) + "\n")
+    rl, rh, rn = [], [], []
+    for scene in ("ship", "arch"):
+        for nm in SPECIES:
+            r_ = ROUTE_FOR[(scene, nm)]
+            rl.append(f"<route_{r_}" if r_ else "0"); rh.append(f">route_{r_}" if r_ else "0")
+            rn.append(len(ROUTES[r_]) if r_ else 0)
+    f.write("; route per centrepiece (ship, arch) x species\n")
+    f.write("rtl\n        dta " + ",".join(rl) + "\nrth\n        dta " + ",".join(rh) + "\n")
+    f.write("rtn\n" + dtalist(rn) + "\n")
+    f.write("bobtab\n" + dtalist([int(round(math.sin(i / 64 * 2 * math.pi))) for i in range(64)]) + "\n")
+    f.write("turnseq\n" + dtalist([8, 8, 9, 9, 9, 9, 8, 8]) + "\n")
+    # sprites redrawn over fish: 0 = centrepiece front, 1 = coral, 2 = centrepiece back
+    sprs = [(0, 0, 0, 0, 0, 0), (CX0, CY0, CW, CH, CORALV, 0), (0, 0, 0, 0, 0, 0)]
+    for name, idx, fn in [("sprx0l", 0, lambda v: v & 255), ("sprx0h", 0, lambda v: v >> 8),
+                          ("spry0", 1, lambda v: v), ("sprw", 2, lambda v: v), ("sprh", 3, lambda v: v),
+                          ("spral", 4, lambda v: v & 255), ("spram", 4, lambda v: (v >> 8) & 255),
+                          ("sprah", 4, lambda v: v >> 16), ("sprmir", 5, lambda v: v)]:
+        f.write(name + "\n" + dtalist([fn(sp[idx]) & 255 for sp in sprs]) + "\n")
+    f.write("slotdummy dta 0\n")
+    f.write("; configurations: " + ", ".join(f"{c}={sc}/{'left' if sd else 'right'}" for c, (sc, sd) in enumerate(CFGS)) + "\n")
+    f.write("; per configuration 18 bytes: front then back (x0l x0h y0 w h al am ah mirror)\ncfgdesc\n")
+    for (fd, bd) in cfg_desc:
+        vals = []
+        for (x0, y0, w_, h_, a_, mr) in (fd, bd):
+            vals += [x0 & 255, x0 >> 8, y0, w_, h_, a_ & 255, (a_ >> 8) & 255, a_ >> 16, mr]
+        f.write(dtalist(vals) + "\n")
+    # ---- management page
+    f.write(f"TEXT0   = {TEXT0}\nUI_FILL = {UI_FILL}\nUI_BORDER = {UI_BORDER}\nUI_FIX0 = {UI_FIXED0}\nUI_FIX1 = {UI_FIXED1}\n")
+    f.write(f"HOFS    = ${HOFS:X}\nSELXOR  = ${SELXOR:02X}\nGH      = {GH}\nPX0     = {PX0}\nPY0     = {PY0}\nPW      = {PW}\nPH      = {PH}\n")
+    f.write(f"ROWH    = {ROWH}\nROW0    = {ROW0}\nLABX    = {LABX}\nVALX    = {VALX}\nMARKX   = {MARKX}\n")
+    f.write(f"SPLITY  = {SPLIT_Y}\nFOOTY   = {FOOT_Y}\nTITLEX  = {TITLE_X}\nTITLEY  = {TITLE_Y}\n")
+    f.write(f"FOOTX   = {FOOT_X - text_width(FOOTER)}\nNROWS   = {NROWS}\nNSET    = {len(SET_NAMES)}\n")
+    f.write(f"MININD  = {MIN_IND}\nMAXIND  = {MAX_IND}\n")
+    f.write("glo\n" + dtalist([v & 255 for v in glyph_addr]) + "\ngmid\n" + dtalist([(v >> 8) & 255 for v in glyph_addr]) +
+            "\nghi\n" + dtalist([v >> 16 for v in glyph_addr]) + "\ngwid\n" + dtalist(GW) + "\n")
+    def cstr(name, t):
+        return f"{name}\n        dta c'{t}',0\n"
+    f.write(cstr("s_title", TITLE) + cstr("s_foot", FOOTER) + cstr("s_mark", ">"))
+    for r, (lab, si, kind, vals) in enumerate(MENU):
+        f.write(cstr(f"s_lab{r}", lab))
+        for v_, t in enumerate(vals):
+            f.write(cstr(f"s_val{r}_{v_}", t))
+    f.write("labl\n        dta " + ",".join(f"<s_lab{r}" for r in range(NROWS)) + "\nlabh\n        dta " + ",".join(f">s_lab{r}" for r in range(NROWS)) + "\n")
+    vl, vh = [], []
+    for r, (lab, si, kind, vals) in enumerate(MENU):
+        for v_ in range(4):
+            nm_ = f"s_val{r}_{min(v_, len(vals) - 1)}"
+            vl.append("<" + nm_); vh.append(">" + nm_)
+    f.write("vall\n        dta " + ",".join(vl) + "\nvalh\n        dta " + ",".join(vh) + "\n")
+    f.write("rowset\n" + dtalist([m[1] for m in MENU]) + "\nrowkind\n" + dtalist([m[2] for m in MENU]) +
+            "\nrownv\n" + dtalist([len(m[3]) for m in MENU]) + "\n")
+    f.write("rowy\n" + dtalist([ROW0 + r * ROWH for r in range(NROWS)]) + "\n")
+    f.write("defset\n" + dtalist(DEFAULT_SET) + "\n")
+    nv = [0] * (len(SET_NAMES) + 1)       # + the save row's status
+    for (lab, si, kind, vals) in MENU:
+        nv[si] = len(vals)
+    f.write("setnv\n" + dtalist(nv) + "\n")
+    p_ = pal.clip(0, 255)
+    f.write("; palette 1, 256 entries x RGB\npaltab\n" + dtalist([int(c_) for c_ in p_.flatten()]) + "\n")
+    f.write("; rock colour variants (32 x RGB): " + ", ".join(v[0] for v in ROCK_VARIANTS) + "\nrocktab\n")
+    for t in rock_tables:
+        f.write(dtalist([c_ for e in t for c_ in e]) + "\n")
+    f.write("; matching gravel colours (32 x RGB)\ngravtab\n")
+    for t in gravel_tables:
+        f.write(dtalist([c_ for e in t for c_ in e]) + "\n")
+    # --- milestone 3 ---
+    f.write(f"SURF    = {SURF}\nSPARK0  = {SPARK0}\nNSPARK  = {NSPARK}\nAIRX    = {AIRX}\nAIRY    = {AIRY}\n")
+    f.write(f"OVPRI   = ${OVPRI:02X}\nROCK0   = {ROCK0}\nSAND0   = {SAND0}\nGLOW0   = {PINK0}\nGLOW1   = {ORNG0 + NORNG}\n")
+    f.write("; offsets of the SURF line-address fields inside each XDL\nxdlofs\n" + dtalist(XDL_OFS) + "\n")
+    rb = [i * W for i in range(SURF)]
+    f.write("ripl\n" + dtalist([v & 255 for v in rb]) + "\nripm\n" + dtalist([(v >> 8) & 255 for v in rb]) + "\n")
+    f.write("; ripple: 64 phases x SURF lines, start-address offset 0..4 px\nriptab\n")
+    f.write(dtalist(RIPPLE.flatten().tolist()) + "\n")
+    f.write("; light scaling: 16 levels x 128 (component/2): value = c * level / 15\nscale\n")
+    f.write(dtalist(SCALE.flatten().tolist()) + "\n")
+    f.write("; lighting: day, dusk, night - levels R,G,B normal then R,G,B glow (coral), bubble colour\nlights\n")
+    for L_ in LIGHTS:
+        f.write(dtalist(list(L_)) + "\n")
+    f.write("sparkc\n" + dtalist([c_ for e in SPARK_COLS for c_ in e]) + "\n")
+    f.write("; bubble shapes (8 rows each, 0 = end), widths for the wobble limit\nbshape\n")
+    for sh in BSHAPES:
+        f.write(dtalist(sh + [0] * (8 - len(sh))) + "\n")
+    f.write("bwob\n" + dtalist(BWOB) + "\n")
+    f.write("bmaxs\n" + dtalist(BMAXS) + "\n")
+    f.write("bhgt\n" + dtalist([len(sh) for sh in BSHAPES]) + "\n")
+    f.write("; pre-shifted bubble shapes: (size*5 + shift)*8 + row\nbshift\n")
+    for sz, sh in enumerate(BSHAPES):
+        for k in range(5):
+            f.write(dtalist([(r >> k) for r in sh] + [0] * (8 - len(sh))) + "\n")
+    rbB = [BUFB + i * W for i in range(SURF)]
+    f.write("ripbl\n" + dtalist([v & 255 for v in rbB]) + "\nripbm\n" + dtalist([(v >> 8) & 255 for v in rbB]) +
+            "\nripbh\n" + dtalist([(v >> 16) & 255 for v in rbB]) + "\n")
+
+if __name__ == "__main__":
+    print("VRAM used up to", hex(addr), " loaded:", len(load_banks) * 4, "KB")
+    prev = os.path.join(OUT, "preview")
+    os.makedirs(prev, exist_ok=True)
+    demo = [(0, 120, 60, 2, False, 0), (1, 200, 100, 3, True, 0), (2, 60, 140, 5, False, 0),
+            (2, 76, 146, 1, False, 0), (2, 46, 150, 6, False, 0), (0, 218, 167, 0, False, 1)]
+    for v in range(4):
+        Image.fromarray(compose_multi(0, demo, v)).resize((W * 3, H * 3), Image.NEAREST).save(f"{prev}/m2_rock{v}.png")
