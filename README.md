@@ -2,7 +2,7 @@
 
 An ambient aquarium for Atari 8-bit computers with a VBXE card. Fish swim around rocks, coral and a sunken pirate ship (or a rock arch) that they swim into and out of. Feed them, tap on the glass, or leave it running through a slow day and night.
 
-![The settings page over the tank](docs/fishtank_panel.png)
+![The settings page over the tank](fishtank_panel.png)
 
 ## Running it
 
@@ -41,7 +41,7 @@ python3 gen.py                      # art, palette, tables and the packed VRAM i
 mads fishtank.asm -o:FISHTANK.XEX
 ```
 
-`gen.py` writes `tables4.inc`, `vramload4.inc` and `vramlz.bin`; the versions here match the released `FISHTANK.XEX` byte for byte. It needs the DejaVu Sans font (`/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf`).
+`gen.py` writes `tables4.inc`, `vramload4.inc` and `vramlz.bin` (the packed art). Run it before assembling, or take `vramlz.bin` from `fishtank_source.zip`, which holds the complete set of build files; either way the result matches the released `FISHTANK.XEX` byte for byte. It needs the DejaVu Sans font (`/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf`).
 
 Checks (they run the program in a small Python 6502/VBXE emulator, `emu.py`, built on py65):
 
@@ -57,8 +57,10 @@ DMA=1.12 [NTSC=1] [FULL=1] [FEED=1] python3 timing2.py FISHTANK.XEX 400   # fram
 | `FISHTANK.XEX` | The program |
 | `src/fishtank.asm` | 6502 source (MADS) |
 | `src/gen.py`, `src/lz.py` | Art and table generator; the packer for the VRAM image |
-| `src/tables4.inc`, `src/vramload4.inc`, `src/vramlz.bin` | Generated files used by the build |
+| `src/tables4.inc`, `src/vramload4.inc` | Generated files used by the build (`vramlz.bin` is generated too) |
+| `fishtank_source.zip` | The full source set as released, including `vramlz.bin` |
 | `src/emu.py`, `src/check5.py`, `src/timing2.py` | Emulator and test scripts |
 | `docs/DESIGN.md` | The original design document |
+| `fishtank_panel.png` | Screenshot of the settings page |
 
 Written with Claude (AI-assisted).
